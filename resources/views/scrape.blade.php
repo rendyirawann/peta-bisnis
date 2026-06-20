@@ -28,6 +28,8 @@
                 <option value="hotel" @selected(old('category')==='hotel')>Hotel</option>
                 <option value="cafe" @selected(old('category')==='cafe')>Cafe</option>
                 <option value="resto" @selected(old('category')==='resto')>Resto</option>
+                <option value="wisata" @selected(old('category')==='wisata')>Wisata</option>
+                <option value="belanja" @selected(old('category')==='belanja')>Belanja</option>
             </select>
         </div>
         <div class="sm:col-span-3">

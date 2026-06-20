@@ -11,9 +11,10 @@ interface Place {
 interface Region { code: string; name: string; }
 interface Paginated { data: Place[]; total: number; current_page: number; last_page: number; }
 
-const CATS: Record<string, string> = { hotel: 'Hotel', cafe: 'Cafe', resto: 'Resto' };
+const CATS: Record<string, string> = { hotel: 'Hotel', cafe: 'Cafe', resto: 'Resto', wisata: 'Wisata', belanja: 'Belanja' };
 const CAT_COLOR: Record<string, string> = {
   hotel: 'bg-indigo-100 text-indigo-700', cafe: 'bg-amber-100 text-amber-700', resto: 'bg-rose-100 text-rose-700',
+  wisata: 'bg-emerald-100 text-emerald-700', belanja: 'bg-sky-100 text-sky-700',
 };
 
 function mapsLink(p: Place): string {

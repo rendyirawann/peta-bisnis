@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -16,9 +17,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 	_ "github.com/lib/pq"
 )
@@ -32,14 +36,120 @@ type Place struct {
 }
 
 var (
-	reLatLng  = regexp.MustCompile(`!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)`)
-	reAtLL    = regexp.MustCompile(`@(-?\d+\.\d+),(-?\d+\.\d+)`)
 	reEmail   = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	reWa      = regexp.MustCompile(`(?:wa\.me/|api\.whatsapp\.com/send\?phone=|chat\.whatsapp\.com/)(\+?\d{6,15})`)
-	reDigits  = regexp.MustCompile(`\d[\d.\s]{2,}`)
-	catWord   = map[string]string{"hotel": "hotel", "cafe": "cafe", "resto": "restoran"}
+	catWord   = map[string]string{"hotel": "hotel", "cafe": "cafe", "resto": "restoran", "wisata": "tempat wisata", "belanja": "toko"}
 	maxResult = envInt("SCRAPER_MAX_RESULTS", 60)
 )
+
+// ---- Parsing protobuf-JSON Google Maps ----
+// Data place TIDAK ada di window.APP_INITIALIZATION_STATE (Google Maps 2026); ia datang lewat
+// response XHR `/search?tbm=map` yang berisi blob `)]}'` protobuf. Kita intercept response itu
+// (lihat scrape) lalu baca field per-index. Index map divalidasi thd data live 2026:
+//   name [11] · rating [4][7] · reviews [37][1] · address [18] · coords [9][2]/[9][3]
+//   phone [178][0][0] · website [7][0] · kategori [13][0] · feature-id [10] · foto [72][0][*][6][0]
+// Anti-rapuh: place dicari via deep-walk (looksPlace) sehingga tetap ketemu walau index list bergeser.
+
+func asArr(x interface{}) ([]interface{}, bool) { a, ok := x.([]interface{}); return a, ok }
+func at(x interface{}, i int) interface{} {
+	if a, ok := asArr(x); ok && i >= 0 && i < len(a) {
+		return a[i]
+	}
+	return nil
+}
+func asStr(x interface{}) string          { s, _ := x.(string); return s }
+func asNum(x interface{}) (float64, bool) { f, ok := x.(float64); return f, ok }
+
+// looksPlace: array berbentuk place (punya nama string di [11] dan koordinat numerik di [9][2]).
+func looksPlace(x interface{}) bool {
+	a, ok := asArr(x)
+	if !ok || len(a) < 12 {
+		return false
+	}
+	if asStr(at(x, 11)) == "" {
+		return false
+	}
+	_, ok = asNum(at(at(x, 9), 2))
+	return ok
+}
+
+// parsePlaces: strip prefix `)]}'`, JSON-parse, deep-walk cari semua blob place, ekstrak field.
+func parsePlaces(body string) []Place {
+	js := body
+	if nl := strings.IndexByte(body, '\n'); nl >= 0 {
+		js = body[nl+1:]
+	} else if len(body) > 4 {
+		js = body[4:]
+	}
+	var d interface{}
+	if json.Unmarshal([]byte(js), &d) != nil {
+		return nil
+	}
+	var out []Place
+	var walk func(x interface{}, depth int)
+	walk = func(x interface{}, depth int) {
+		if depth > 12 {
+			return
+		}
+		if looksPlace(x) {
+			out = append(out, placeFromBlob(x))
+			return // jangan turun ke dalam blob place
+		}
+		if a, ok := asArr(x); ok {
+			for _, v := range a {
+				walk(v, depth+1)
+			}
+		}
+	}
+	walk(d, 0)
+	return out
+}
+
+func placeFromBlob(x interface{}) Place {
+	var p Place
+	p.Name = asStr(at(x, 11))
+	if r, ok := asNum(at(at(x, 4), 7)); ok {
+		p.Rating = r
+	}
+	if rv, ok := asNum(at(at(x, 37), 1)); ok {
+		p.Reviews = int(rv)
+	}
+	p.Address = asStr(at(x, 18))
+	p.Phone = strings.TrimSpace(asStr(at(at(at(x, 178), 0), 0)))
+	p.Website = asStr(at(at(x, 7), 0))
+	if lat, ok := asNum(at(at(x, 9), 2)); ok {
+		if lng, ok2 := asNum(at(at(x, 9), 3)); ok2 {
+			p.Lat, p.Lng = ftoa(lat), ftoa(lng)
+		}
+	}
+	// foto: [72][0] = list, tiap item url di [6][0]
+	if photos, ok := asArr(at(at(x, 72), 0)); ok {
+		for _, it := range photos {
+			if u := asStr(at(at(it, 6), 0)); strings.HasPrefix(u, "http") {
+				p.Photos = append(p.Photos, u)
+				if len(p.Photos) >= 6 {
+					break
+				}
+			}
+		}
+	}
+	// feature-id [10] = "0x<hex>:0x<cid_hex>" → place_id stabil + deep-link maps via cid
+	fid := asStr(at(x, 10))
+	if fid != "" {
+		p.PlaceID = "gmaps-" + fid
+		if parts := strings.Split(fid, ":"); len(parts) == 2 {
+			if cid, err := strconv.ParseUint(strings.TrimPrefix(parts[1], "0x"), 16, 64); err == nil {
+				p.MapsURL = fmt.Sprintf("https://maps.google.com/?cid=%d", cid)
+			}
+		}
+	} else {
+		p.PlaceID = "gmaps-" + md5hex(p.Name+"|"+p.Lat+"|"+p.Lng)
+	}
+	if p.MapsURL == "" {
+		p.MapsURL = "https://www.google.com/maps/search/?api=1&query=" + url.QueryEscape(p.Name)
+	}
+	return p
+}
 
 func main() {
 	db, err := sql.Open("postgres", dsn())
@@ -117,6 +227,11 @@ func scrape(query string) ([]Place, error) {
 		chromedp.Flag("lang", "en-US"),
 		chromedp.UserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
 	)
+	// Proxy opsional utk scraping volume besar (hindari blokir IP VPS):
+	//   SCRAPER_PROXY=http://user:pass@host:port  atau  socks5://host:port
+	if px := os.Getenv("SCRAPER_PROXY"); px != "" {
+		opts = append(opts, chromedp.ProxyServer(px))
+	}
 	alloc, cancelA := chromedp.NewExecAllocator(context.Background(), opts...)
 	defer cancelA()
 	ctx, cancelC := chromedp.NewContext(alloc)
@@ -124,59 +239,76 @@ func scrape(query string) ([]Place, error) {
 	ctx, cancelT := context.WithTimeout(ctx, 8*time.Minute)
 	defer cancelT()
 
+	// Intercept response XHR Google Maps yang memuat blob protobuf `)]}'` (sumber data place).
+	var mu sync.Mutex
+	reqURL := map[network.RequestID]string{}
+	var bodies []string
+	chromedp.ListenTarget(ctx, func(ev interface{}) {
+		switch e := ev.(type) {
+		case *network.EventResponseReceived:
+			mu.Lock()
+			reqURL[e.RequestID] = e.Response.URL
+			mu.Unlock()
+		case *network.EventLoadingFinished:
+			id := e.RequestID
+			go func() {
+				c := chromedp.FromContext(ctx)
+				if c == nil || c.Target == nil {
+					return
+				}
+				b, err := network.GetResponseBody(id).Do(cdp.WithExecutor(ctx, c.Target))
+				if err != nil {
+					return
+				}
+				s := string(b)
+				if !strings.HasPrefix(s, ")]}'") {
+					return
+				}
+				mu.Lock()
+				u := reqURL[id]
+				if strings.Contains(u, "/search") {
+					bodies = append(bodies, s)
+				}
+				mu.Unlock()
+			}()
+		}
+	})
+
 	searchURL := "https://www.google.com/maps/search/" + url.PathEscape(query) + "?hl=en&gl=ID"
-	var links []string
-	err := chromedp.Run(ctx,
+	if err := chromedp.Run(ctx,
+		network.Enable(),
 		chromedp.Navigate(searchURL),
 		chromedp.Sleep(3*time.Second),
 		acceptConsent(),
-		chromedp.WaitVisible(`div[role="feed"]`, chromedp.ByQuery),
-		scrollFeed(12),
-		chromedp.Evaluate(`Array.from(document.querySelectorAll('a[href*="/maps/place/"]')).map(a=>a.href)`, &links),
-	)
-	if err != nil {
+		chromedp.WaitVisible(`div[role="feed"], h1`, chromedp.ByQuery),
+	); err != nil {
 		return nil, fmt.Errorf("search: %w", err)
 	}
-	links = dedupStr(links)
-	if len(links) > maxResult {
-		links = links[:maxResult]
-	}
+	// Scroll feed memicu XHR pagination → makin banyak place ter-capture, sampai cukup / mentok.
+	scrollFeed(ctx, maxResult)
+	time.Sleep(2 * time.Second) // beri waktu body XHR terakhir terambil
 
+	mu.Lock()
+	bs := append([]string(nil), bodies...)
+	mu.Unlock()
+
+	seen := map[string]bool{}
 	var out []Place
-	for _, link := range links {
-		p := Place{MapsURL: link}
-		var loc, ratingTxt, reviewsTxt string
-		var photos []string
-		cctx, ccancel := context.WithTimeout(ctx, 40*time.Second)
-		_ = chromedp.Run(cctx,
-			chromedp.Navigate(link),
-			chromedp.WaitVisible(`h1`, chromedp.ByQuery),
-			chromedp.Text(`h1.DUwDvf`, &p.Name, chromedp.ByQuery, chromedp.AtLeast(0)),
-			chromedp.AttributeValue(`button[data-item-id="address"]`, "aria-label", &p.Address, nil, chromedp.AtLeast(0)),
-			chromedp.AttributeValue(`a[data-item-id="authority"]`, "href", &p.Website, nil, chromedp.AtLeast(0)),
-			chromedp.AttributeValue(`button[data-item-id^="phone:tel:"]`, "aria-label", &p.Phone, nil, chromedp.AtLeast(0)),
-			chromedp.Text(`div.F7nice span[aria-hidden="true"]`, &ratingTxt, chromedp.ByQuery, chromedp.AtLeast(0)),
-			chromedp.Text(`div.F7nice span[aria-label*="review" i]`, &reviewsTxt, chromedp.ByQuery, chromedp.AtLeast(0)),
-			chromedp.Evaluate(`Array.from(document.querySelectorAll('button img[src*="googleusercontent"],img[src*="googleusercontent"]')).slice(0,5).map(i=>i.src)`, &photos),
-			chromedp.Location(&loc),
-		)
-		ccancel()
-		if p.Name == "" {
-			continue
+	for _, body := range bs {
+		for _, p := range parsePlaces(body) {
+			key := p.PlaceID
+			if key == "" {
+				key = p.Name + "|" + p.Lat
+			}
+			if seen[key] || p.Name == "" {
+				continue
+			}
+			seen[key] = true
+			out = append(out, p)
 		}
-		if m := reLatLng.FindStringSubmatch(loc); m != nil {
-			p.Lat, p.Lng = m[1], m[2]
-		} else if m := reAtLL.FindStringSubmatch(loc); m != nil {
-			p.Lat, p.Lng = m[1], m[2]
-		}
-		p.Rating = parseFloat(ratingTxt)
-		p.Reviews = parseInt(reviewsTxt)
-		p.Phone = cleanPhone(p.Phone)
-		p.Address = strings.TrimPrefix(strings.TrimPrefix(p.Address, "Address: "), "Alamat: ")
-		p.Photos = photos
-		p.PlaceID = "gmaps-" + md5hex(p.Name+"|"+p.Lat+"|"+p.Lng)
-		out = append(out, p)
-		time.Sleep(time.Duration(2000+rand.Intn(3000)) * time.Millisecond)
+	}
+	if len(out) > maxResult {
+		out = out[:maxResult]
 	}
 	return out, nil
 }
@@ -189,21 +321,27 @@ func acceptConsent() chromedp.Action {
 	})
 }
 
-func scrollFeed(n int) chromedp.Action {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
-		var prev int
-		for i := 0; i < n; i++ {
-			_ = chromedp.Run(ctx, chromedp.Evaluate(`(()=>{const f=document.querySelector('div[role="feed"]');if(f)f.scrollBy(0,3000);})()`, nil))
-			time.Sleep(time.Duration(1200+rand.Intn(1500)) * time.Millisecond)
-			var cnt int
-			chromedp.Run(ctx, chromedp.Evaluate(`document.querySelectorAll('a[href*="/maps/place/"]').length`, &cnt))
-			if cnt == prev && i > 2 {
-				break
-			}
-			prev = cnt
+// scrollFeed: gulir feed hasil pencarian sampai jumlah place di DOM >= target atau mentok.
+// Tiap scroll memicu XHR pagination `/search` baru yang di-capture interceptor di scrape().
+func scrollFeed(ctx context.Context, target int) {
+	prev, stall := 0, 0
+	for i := 0; i < 40; i++ {
+		_ = chromedp.Run(ctx, chromedp.Evaluate(`(()=>{const f=document.querySelector('div[role="feed"]');if(f)f.scrollBy(0,4000);})()`, nil))
+		time.Sleep(time.Duration(1200+rand.Intn(1300)) * time.Millisecond)
+		var cnt int
+		_ = chromedp.Run(ctx, chromedp.Evaluate(`document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]').length`, &cnt))
+		if cnt >= target {
+			break
 		}
-		return nil
-	})
+		if cnt == prev {
+			if stall++; stall >= 3 {
+				break // mentok (akhir hasil / "you've reached the end")
+			}
+		} else {
+			stall = 0
+		}
+		prev = cnt
+	}
 }
 
 func enrich(p *Place) {
@@ -296,11 +434,33 @@ func fetch(u string) string {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return string(b)
 }
-func env(k, d string) string { if v := os.Getenv(k); v != "" { return v }; return d }
-func envInt(k string, d int) int { if v := os.Getenv(k); v != "" { if n, e := strconv.Atoi(v); e == nil { return n } }; return d }
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+func envInt(k string, d int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, e := strconv.Atoi(v); e == nil {
+			return n
+		}
+	}
+	return d
+}
 func md5hex(s string) string { return fmt.Sprintf("%x", md5.Sum([]byte(s))) }
-func nullStr(s string) interface{} { if strings.TrimSpace(s) == "" { return nil }; return s }
-func truncate(s string, n int) string { if len(s) > n { return s[:n] }; return s }
+func nullStr(s string) interface{} {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
 func badEmail(e string) bool {
 	for _, x := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif", "sentry", "wixpress", "example.com"} {
 		if strings.Contains(strings.ToLower(e), x) {
@@ -309,17 +469,4 @@ func badEmail(e string) bool {
 	}
 	return false
 }
-func cleanPhone(s string) string { return strings.TrimSpace(strings.TrimPrefix(s, "Phone: ")) }
-func parseFloat(s string) float64 { s = strings.ReplaceAll(strings.TrimSpace(s), ",", "."); f, _ := strconv.ParseFloat(s, 64); return f }
-func parseInt(s string) int { m := reDigits.FindString(s); m = regexp.MustCompile(`\D`).ReplaceAllString(m, ""); n, _ := strconv.Atoi(m); return n }
-func dedupStr(in []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range in {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	return out
-}
+func ftoa(f float64) string { return strconv.FormatFloat(f, 'f', 7, 64) }
