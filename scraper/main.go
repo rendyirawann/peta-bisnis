@@ -38,7 +38,7 @@ type Place struct {
 var (
 	reEmail   = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	reWa      = regexp.MustCompile(`(?:wa\.me/|api\.whatsapp\.com/send\?phone=|chat\.whatsapp\.com/)(\+?\d{6,15})`)
-	catWord   = map[string]string{"hotel": "hotel", "cafe": "cafe", "resto": "restoran", "wisata": "tempat wisata", "belanja": "toko"}
+	catWord   = map[string]string{"hotel": "hotel", "cafe": "cafe", "resto": "restoran", "wisata": "tempat wisata", "belanja": "toko", "umkm": "UMKM"}
 	maxResult = envInt("SCRAPER_MAX_RESULTS", 60)
 )
 

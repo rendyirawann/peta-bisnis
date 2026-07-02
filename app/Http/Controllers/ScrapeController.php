@@ -14,7 +14,7 @@ class ScrapeController extends Controller {
         $data = $request->validate([
             'province_code' => 'required|exists:provinces,code',
             'city_code'     => 'required|exists:cities,code',
-            'category'      => 'required|in:hotel,cafe,resto,wisata,belanja',
+            'category'      => 'required|in:hotel,cafe,resto,wisata,belanja,umkm',
         ]);
 
         $isSuper = Auth::check() && Auth::user()->role === 'Superadmin';
