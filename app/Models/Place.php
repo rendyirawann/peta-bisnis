@@ -11,7 +11,7 @@ class Place extends Model {
         'images' => 'array', 'rating' => 'float', 'reviews_count' => 'integer',
         'latitude' => 'float', 'longitude' => 'float', 'scraped_at' => 'datetime',
     ];
-    public const CATEGORIES = ['hotel' => 'Hotel', 'cafe' => 'Cafe', 'resto' => 'Resto', 'wisata' => 'Wisata', 'belanja' => 'Belanja', 'umkm' => 'UMKM'];
+    public const CATEGORIES = ['hotel' => 'Hotel', 'cafe' => 'Cafe', 'resto' => 'Resto', 'wisata' => 'Wisata', 'belanja' => 'Belanja', 'umkm' => 'UMKM', 'perusahaan' => 'Perusahaan'];
     public function province() { return $this->belongsTo(Province::class, 'province_code', 'code'); }
     public function city() { return $this->belongsTo(City::class, 'city_code', 'code'); }
 }

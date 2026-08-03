@@ -31,6 +31,7 @@
                 <option value="wisata" @selected(old('category')==='wisata')>Wisata</option>
                 <option value="belanja" @selected(old('category')==='belanja')>Belanja</option>
                 <option value="umkm" @selected(old('category')==='umkm')>UMKM</option>
+                <option value="perusahaan" @selected(old('category')==='perusahaan')>Perusahaan (PT/CV)</option>
             </select>
         </div>
         <div class="sm:col-span-3">

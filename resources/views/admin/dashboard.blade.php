@@ -16,7 +16,7 @@
             @csrf
             <select name="province_code" id="province" required class="rounded-xl border-slate-200"><option value="">Provinsi</option>@foreach($provinces as $p)<option value="{{ $p->code }}">{{ $p->name }}</option>@endforeach</select>
             <select name="city_code" id="city" required class="rounded-xl border-slate-200"><option value="">Kota/Kab</option></select>
-            <select name="category" required class="rounded-xl border-slate-200"><option value="">Kategori</option><option value="hotel">Hotel</option><option value="cafe">Cafe</option><option value="resto">Resto</option></select>
+            <select name="category" required class="rounded-xl border-slate-200"><option value="">Kategori</option><option value="hotel">Hotel</option><option value="cafe">Cafe</option><option value="resto">Resto</option><option value="wisata">Wisata</option><option value="belanja">Belanja</option><option value="umkm">UMKM</option><option value="perusahaan">Perusahaan (PT/CV)</option></select>
             <button class="rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700 py-2.5">Scrape / Perbarui</button>
         </form>
     </div>

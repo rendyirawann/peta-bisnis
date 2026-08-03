@@ -38,7 +38,18 @@ type Place struct {
 var (
 	reEmail   = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	reWa      = regexp.MustCompile(`(?:wa\.me/|api\.whatsapp\.com/send\?phone=|chat\.whatsapp\.com/)(\+?\d{6,15})`)
-	catWord   = map[string]string{"hotel": "hotel", "cafe": "cafe", "resto": "restoran", "wisata": "tempat wisata", "belanja": "toko", "umkm": "UMKM"}
+	// Tiap kategori = daftar term pencarian LUAS (semantik), bukan 1 kata harfiah.
+	// Scraper menjalankan tiap term sebagai query "<term> di <kota> <prov>" di Maps,
+	// lalu semua hasil digabung & di-dedup by place_id (lihat process()).
+	catTerms = map[string][]string{
+		"resto": {"rumah makan", "restoran", "warung makan", "warteg", "rumah makan padang", "nasi padang", "seafood", "ayam goreng", "bebek goreng", "pecel lele", "bakso", "mie ayam", "sate", "soto", "nasi goreng", "ikan bakar", "warung nasi", "nasi uduk", "lalapan", "gado-gado", "depot makan", "kedai makan", "katering", "masakan sunda", "gudeg", "pempek"},
+		"cafe": {"cafe", "kafe", "coffee shop", "kedai kopi", "warung kopi", "warkop", "coffee", "kopi", "angkringan", "coffee house", "kopi kekinian", "kedai kopi kekinian", "specialty coffee", "kopi susu", "coffee roastery", "cafe kekinian", "kedai teh", "tea house", "ngopi", "coffee & eatery", "bakery", "toko roti", "patisserie", "cafe estetik", "tempat nongkrong"},
+		"umkm": {"warung", "toko kelontong", "toko sembako", "kios", "umkm", "toko pracangan", "warung klontong", "agen sembako", "toko grosir", "laundry", "pangkas rambut", "barbershop", "salon", "konveksi", "penjahit", "sablon", "fotokopi", "percetakan", "toko atk", "bengkel", "home industry", "toko baju", "toko kue rumahan", "reparasi elektronik", "toko online"},
+		"hotel": {"hotel", "penginapan", "guest house", "homestay", "villa", "wisma", "losmen", "resort", "hotel melati", "hotel murah", "cottage", "bungalow", "motel", "hostel", "pondok wisata", "penginapan murah", "hotel syariah", "penginapan syariah", "kos eksklusif", "guesthouse", "inn", "hotel bintang", "villa penginapan", "resort tepi pantai"},
+		"wisata": {"wisata", "tempat wisata", "objek wisata", "wisata alam", "pantai", "air terjun", "curug", "taman rekreasi", "taman wisata", "museum", "kebun binatang", "danau", "candi", "situs sejarah", "goa", "pemandian air panas", "taman nasional", "kebun raya", "desa wisata", "agrowisata", "waterpark", "taman bermain", "waduk", "benteng", "monumen", "taman safari", "wisata bahari", "bumi perkemahan"},
+		"belanja": {"toko", "minimarket", "supermarket", "swalayan", "pusat perbelanjaan", "mall", "pasar", "toko baju", "toko pakaian", "butik", "distro", "toko elektronik", "toko bangunan", "toko kelontong", "toko sembako", "grosir", "toko sepatu", "toko emas", "toko perhiasan", "toko furniture", "toko buku", "toko kosmetik", "konter hp", "toko mainan", "department store", "toko oleh-oleh", "toko olahraga", "toko tas"},
+		"perusahaan": {"pt", "cv", "perusahaan", "pabrik", "distributor", "industri", "supplier", "kontraktor", "ekspedisi", "gudang", "logistik", "manufaktur", "kawasan industri", "perusahaan konstruksi", "kantor perusahaan", "perusahaan dagang", "developer perumahan", "eksportir", "importir", "jasa ekspedisi", "cargo", "trading company", "distributor resmi", "perusahaan manufaktur"},
+	}
 	maxResult = envInt("SCRAPER_MAX_RESULTS", 60)
 )
 
@@ -197,14 +208,36 @@ func process(db *sql.DB, runID int, provCode, cityCode, cat string) (int, error)
 	if cityName == "" {
 		return 0, fmt.Errorf("city %s tidak ditemukan", cityCode)
 	}
-	query := fmt.Sprintf("%s di %s %s", catWord[cat], cityName, provName)
-
-	places, err := scrape(query)
-	if err != nil {
-		return 0, err
+	terms := catTerms[cat]
+	if len(terms) == 0 {
+		terms = []string{cat} // fallback kategori tak dikenal
 	}
+
+	// Jalankan SEMUA term kategori, gabung hasil, dedup by place_id -> cakupan seluas mungkin.
+	uniq := map[string]Place{}
+	for i, term := range terms {
+		query := fmt.Sprintf("%s di %s %s", term, cityName, provName)
+		places, err := scrape(query)
+		if err != nil {
+			log.Printf("run %d: term %q gagal: %v (lanjut)", runID, term, err)
+		} else {
+			for _, p := range places {
+				if p.PlaceID == "" {
+					continue
+				}
+				if _, ok := uniq[p.PlaceID]; !ok {
+					uniq[p.PlaceID] = p
+				}
+			}
+		}
+		log.Printf("run %d: term %d/%d %q -> %d tempat unik (kumulatif)", runID, i+1, len(terms), term, len(uniq))
+		if i < len(terms)-1 {
+			time.Sleep(2 * time.Second) // jeda antar-term: kurangi risiko rate-limit/CAPTCHA
+		}
+	}
+
 	count := 0
-	for _, p := range places {
+	for _, p := range uniq {
 		if p.Website != "" {
 			enrich(&p)
 		}
